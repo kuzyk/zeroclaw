@@ -1,54 +1,131 @@
-name: Build ARM64 (all-features)
+name: Docker Publish ARM64 (all-features)
 
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
-    tags: ['v*']
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_ref:
+        description: "Гілка, тег або коміт для збірки (порожнє = поточна гілка)"
+        required: false
+        type: string
+      stem:
+        description: "Назва варіанту з dev/ci/docker-tags.toml"
+        required: false
+        type: string
+        default: "all-features"
+      push:
+        description: "Пушити образ у GHCR (вимкніть для тестового прогону)"
+        required: false
+        type: boolean
+        default: true
+      floating:
+        description: "Оновити плаваючий тег (:all-features)"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: docker-arm64-${{ inputs.release_ref || github.ref_name }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
   packages: write
 
+env:
+  REGISTRY: ghcr.io
+
 jobs:
-  build-aarch64:
-    runs-on: ubuntu-26.04-arm
+  publish-arm64:
+    name: Build & push aarch64 (all-features)
+    runs-on: ubuntu-24.04-arm
+    # Перша холодна збірка all-features без кешу може тривати понад 60-90 хв
+    timeout-minutes: 180
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          registry: ghcr.io
+          ref: ${{ inputs.release_ref || github.ref }}
+
+      - name: Resolve commit SHA and docker-tags.toml config
+        id: meta
+        shell: bash
+        env:
+          WANT_STEM: ${{ inputs.stem || 'all-features' }}
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # GHCR вимагає назву образу виключно в нижньому регістрі
+          echo "image=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+          # Використовуємо стандартний Python 3.12 (tomllib), бо на ARM-раннерах yq може бути відсутній
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+
+          want = os.environ["WANT_STEM"].strip()
+          data = tomllib.loads(pathlib.Path("dev/ci/docker-tags.toml").read_text())
+          tags = data.get("tags", [])
+          entry = next((t for t in tags if t.get("stem") == want), None)
+          if not entry:
+              known = ", ".join(str(t.get("stem")) for t in tags)
+              raise SystemExit(f"Stem '{want}' not found in dev/ci/docker-tags.toml. Known stems: {known}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for key in ("dockerfile", "flags", "pinned_tag", "floating_tag"):
+                  out.write(f"{key}={entry.get(key, '')}\n")
+          PY
+
+      - name: Log in to GHCR
+        if: ${{ inputs.push || github.event_name == 'push' }}
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=raw,value=all-features
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=arm64-
+      - name: Fetch the build memory helper
+        id: memory_helper
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 origin "${GITHUB_WORKFLOW_SHA}"
+          git show "${GITHUB_WORKFLOW_SHA}:scripts/ci/dist_runner_memory.sh" \
+            > "${RUNNER_TEMP}/dist_runner_memory.sh"
 
-      - name: Build and push aarch64 image
-        uses: docker/build-push-action@v6
+      - name: Prepare bounded build memory (swap for fat-LTO link)
+        id: dist_memory
+        timeout-minutes: 5
+        shell: bash
+        run: bash "${RUNNER_TEMP}/dist_runner_memory.sh" prepare
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 1
+
+      - name: Build and push linux/arm64 image
+        uses: docker/build-push-action@1dc73863535b631f98b2378be8619f83b136f4a0 # v6.18.0
         with:
           context: .
-          # Вкажіть Dockerfile із матриці all-features (наприклад ./Dockerfile або ./Dockerfile.debian)
-          file: ./Dockerfile
+          file: ${{ steps.meta.outputs.dockerfile }}
           platforms: linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # Скопіюйте точні build-args із запису all-features у docker-publish.yml (#L126)
+          push: ${{ inputs.push || github.event_name == 'push' }}
           build-args: |
-            CARGO_FEATURES=--all-features
-          cache-from: type=gha,scope=aarch64-all-features
-          cache-to: type=gha,mode=max,scope=aarch64-all-features
+            ZEROCLAW_CARGO_FLAGS=${{ steps.meta.outputs.flags }}
+            ZEROCLAW_BUILD_ID=${{ steps.meta.outputs.sha }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.pinned_tag }}
+            ${{ (inputs.floating || github.event_name == 'push') && format('{0}/{1}:{2}', env.REGISTRY, steps.meta.outputs.image, steps.meta.outputs.floating_tag) || '' }}
+          cache-from: type=gha,scope=arm64-all-features
+          cache-to: type=gha,mode=max,scope=arm64-all-features
+
+      - name: Report and release owned build memory
+        if: always() && steps.memory_helper.outcome == 'success'
+        timeout-minutes: 5
+        shell: bash
+        env:
+          ZC_DIST_SWAP_FILE: ${{ steps.dist_memory.outputs.swap_file }}
+          ZC_DIST_SWAP_IDENTITY: ${{ steps.dist_memory.outputs.swap_identity }}
+        run: bash "${RUNNER_TEMP}/dist_runner_memory.sh" cleanup
