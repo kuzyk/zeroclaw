@@ -15,13 +15,22 @@ on:
         required: false
         type: string
         default: "all-features"
+      dockerfile_override:
+        description: "Примусовий Dockerfile (порожнє = брати з docker-tags.toml)"
+        required: false
+        type: string
+      disable_fat_lto:
+        description: "Вимкнути fat-LTO та обмежити jobs=2 (захист від OOM)"
+        required: false
+        type: boolean
+        default: true
       push:
-        description: "Пушити образ у GHCR (вимкніть для тестового прогону)"
+        description: "Пушити образ у GHCR"
         required: false
         type: boolean
         default: true
       floating:
-        description: "Оновити плаваючий тег (:all-features)"
+        description: "Оновити плаваючий тег"
         required: false
         type: boolean
         default: true
@@ -41,9 +50,14 @@ jobs:
   publish-arm64:
     name: Build & push aarch64 (all-features)
     runs-on: ubuntu-24.04-arm
-    # Перша холодна збірка all-features без кешу може тривати понад 60-90 хв
     timeout-minutes: 180
     steps:
+      - name: Free unused runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -54,49 +68,68 @@ jobs:
         shell: bash
         env:
           WANT_STEM: ${{ inputs.stem || 'all-features' }}
+          DOCKERFILE_OVERRIDE: ${{ inputs.dockerfile_override }}
+          DISABLE_FAT_LTO: ${{ github.event_name != 'workflow_dispatch' || inputs.disable_fat_lto }}
         run: |
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          # GHCR вимагає назву образу виключно в нижньому регістрі
           echo "image=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
-          # Використовуємо стандартний Python 3.12 (tomllib), бо на ARM-раннерах yq може бути відсутній
           python3 - <<'PY'
           import os, pathlib, tomllib
 
           want = os.environ["WANT_STEM"].strip()
+          override_df = os.environ.get("DOCKERFILE_OVERRIDE", "").strip()
+          disable_lto = os.environ.get("DISABLE_FAT_LTO", "true").lower() == "true"
+
           data = tomllib.loads(pathlib.Path("dev/ci/docker-tags.toml").read_text())
           tags = data.get("tags", [])
+
           entry = next((t for t in tags if t.get("stem") == want), None)
+          if not entry and want == "all-features":
+              entry = next((t for t in tags if "--all-features" in str(t.get("flags", ""))), None)
+
           if not entry:
-              known = ", ".join(str(t.get("stem")) for t in tags)
-              raise SystemExit(f"Stem '{want}' not found in dev/ci/docker-tags.toml. Known stems: {known}")
+              known = ", ".join(f"{t.get('stem')} ({t.get('flags', '')})" for t in tags)
+              raise SystemExit(f"Stem '{want}' not found. Available in docker-tags.toml: {known}")
+
+          dockerfile = override_df or str(entry.get("dockerfile", "")).strip()
+          flags = str(entry.get("flags", "")).strip()
+          if disable_lto:
+              flags = f"{flags} --config profile.release.lto=false --config profile.release.codegen-units=16 -j 2".strip()
+
+          print(f"Selected stem={entry.get('stem')} dockerfile={dockerfile} flags={flags}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              for key in ("dockerfile", "flags", "pinned_tag", "floating_tag"):
-                  out.write(f"{key}={entry.get(key, '')}\n")
+              out.write(f"dockerfile={dockerfile}\n")
+              out.write(f"flags={flags}\n")
+              out.write(f"pinned_tag={entry.get('pinned_tag', '')}\n")
+              out.write(f"floating_tag={entry.get('floating_tag', '')}\n")
           PY
 
       - name: Log in to GHCR
         if: ${{ inputs.push || github.event_name == 'push' }}
-        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
 
       - name: Fetch the build memory helper
         id: memory_helper
         shell: bash
         run: |
-          git fetch --no-tags --depth=1 origin "${GITHUB_WORKFLOW_SHA}"
-          git show "${GITHUB_WORKFLOW_SHA}:scripts/ci/dist_runner_memory.sh" \
-            > "${RUNNER_TEMP}/dist_runner_memory.sh"
+          if [ -f "scripts/ci/dist_runner_memory.sh" ]; then
+            cp "scripts/ci/dist_runner_memory.sh" "${RUNNER_TEMP}/dist_runner_memory.sh"
+          else
+            git fetch --no-tags --depth=1 origin "${GITHUB_WORKFLOW_SHA}"
+            git show "${GITHUB_WORKFLOW_SHA}:scripts/ci/dist_runner_memory.sh" \
+              > "${RUNNER_TEMP}/dist_runner_memory.sh"
+          fi
 
-      - name: Prepare bounded build memory (swap for fat-LTO link)
+      - name: Prepare bounded build memory (swap)
         id: dist_memory
         timeout-minutes: 5
         shell: bash
-        run: bash "${RUNNER_TEMP}/dist_runner_memory.sh" prepare
+        run: |
+          bash "${RUNNER_TEMP}/dist_runner_memory.sh" prepare
+          free -h
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
