@@ -16,7 +16,7 @@ on:
         type: string
         default: "all-features"
       dockerfile_override:
-        description: "Примусовий Dockerfile (порожнє = брати з docker-tags.toml)"
+        description: "Примусовий Dockerfile (за замовчуванням Containerfile замінюється на Dockerfile)"
         required: false
         type: string
       disable_fat_lto:
@@ -30,7 +30,7 @@ on:
         type: boolean
         default: true
       floating:
-        description: "Оновити плаваючий тег"
+        description: "Оновити плаваючий тег (:all-features)"
         required: false
         type: boolean
         default: true
@@ -92,14 +92,24 @@ jobs:
               known = ", ".join(f"{t.get('stem')} ({t.get('flags', '')})" for t in tags)
               raise SystemExit(f"Stem '{want}' not found. Available in docker-tags.toml: {known}")
 
-          dockerfile = override_df or str(entry.get("dockerfile", "")).strip()
+          raw_df = str(entry.get("dockerfile", "")).strip()
+          # Containerfile базується на образах stagex/* (тільки linux/amd64), тому замінюємо на Dockerfile
+          if override_df:
+              dockerfile = override_df
+          elif not raw_df or pathlib.Path(raw_df).name == "Containerfile":
+              dockerfile = "Dockerfile"
+          else:
+              dockerfile = raw_df
+
           flags = str(entry.get("flags", "")).strip()
           if disable_lto:
               flags = f"{flags} --config profile.release.lto=false --config profile.release.codegen-units=16 -j 2".strip()
 
-          print(f"Selected stem={entry.get('stem')} dockerfile={dockerfile} flags={flags}")
+          stem = str(entry.get("stem", want)).strip()
+          print(f"Selected stem={stem} dockerfile={dockerfile} flags={flags}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"stem={stem}\n")
               out.write(f"dockerfile={dockerfile}\n")
               out.write(f"flags={flags}\n")
               out.write(f"pinned_tag={entry.get('pinned_tag', '')}\n")
@@ -151,8 +161,8 @@ jobs:
           tags: |
             ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.pinned_tag }}
             ${{ (inputs.floating || github.event_name == 'push') && format('{0}/{1}:{2}', env.REGISTRY, steps.meta.outputs.image, steps.meta.outputs.floating_tag) || '' }}
-          cache-from: type=gha,scope=arm64-all-features
-          cache-to: type=gha,mode=max,scope=arm64-all-features
+          cache-from: type=gha,scope=arm64-${{ steps.meta.outputs.stem }}
+          cache-to: type=gha,mode=max,scope=arm64-${{ steps.meta.outputs.stem }}
 
       - name: Report and release owned build memory
         if: always() && steps.memory_helper.outcome == 'success'
