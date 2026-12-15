@@ -29,9 +29,8 @@ jobs:
 
       - name: Встановлення Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Додавання цільової платформи Rust
-        run: rustup target add aarch64-unknown-linux-gnu
+        with:
+          targets: aarch64-unknown-linux-gnu
 
       - name: Кешування залежностей Cargo
         uses: Swatinem/rust-cache@v2
@@ -46,11 +45,20 @@ jobs:
             --locked \
             --target aarch64-unknown-linux-gnu \
             --no-default-features \
-            --features "acp-bridge,agent-runtime,browser-native,channel-acp-server,channel-email,channel-git,embedded-web,gateway,provider-github,sandbox-landlock,tool-google-workspace,webauthn"
+            --features "acp-bridge,agent-runtime,browser-native,channel-acp-server,channel-email,channel-filesystem,channel-git,channel-webhook,embedded-web,gateway,observability-otel,observability-prometheus,provider-github,sandbox-landlock,schema-export,tool-google-workspace,webauthn"
+
+      - name: Пакування релізного архіву (zeroclaw-aarch64-unknown-linux-gnu.tar.gz)
+        run: |
+          rm -rf release-pkg
+          mkdir -p release-pkg
+          cp target/aarch64-unknown-linux-gnu/release/zeroclaw release-pkg/
+          mkdir -p release-pkg/web
+          cp -r web/dist release-pkg/web/dist
+          tar -czvf zeroclaw-aarch64-unknown-linux-gnu.tar.gz -C release-pkg .
 
       - name: Завантаження зібраного артефакту
         uses: actions/upload-artifact@v4
         with:
           name: zeroclaw-aarch64-unknown-linux-gnu
-          path: target/aarch64-unknown-linux-gnu/release/zeroclaw
+          path: zeroclaw-aarch64-unknown-linux-gnu.tar.gz
           if-no-files-found: error
