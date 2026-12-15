@@ -1,174 +1,48 @@
-name: Docker Publish ARM64 (all-features)
+name: Build ZeroClaw Custom Binary
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
-    inputs:
-      release_ref:
-        description: "Гілка, тег або коміт для збірки (порожнє = поточна гілка)"
-        required: false
-        type: string
-      stem:
-        description: "Назва варіанту з dev/ci/docker-tags.toml"
-        required: false
-        type: string
-        default: "all-features"
-      dockerfile_override:
-        description: "Примусовий Dockerfile (за замовчуванням Containerfile замінюється на Dockerfile)"
-        required: false
-        type: string
-      disable_fat_lto:
-        description: "Вимкнути fat-LTO та обмежити jobs=2 (захист від OOM)"
-        required: false
-        type: boolean
-        default: true
-      push:
-        description: "Пушити образ у GHCR"
-        required: false
-        type: boolean
-        default: true
-      floating:
-        description: "Оновити плаваючий тег (:all-features)"
-        required: false
-        type: boolean
-        default: true
-
-concurrency:
-  group: docker-arm64-${{ inputs.release_ref || github.ref_name }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-  packages: write
+  push:
+    branches: [ master ]
 
 env:
-  REGISTRY: ghcr.io
+  CARGO_TERM_COLOR: always
 
 jobs:
-  publish-arm64:
-    name: Build & push aarch64 (all-features)
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 180
+  build-zeroclaw:
+    name: Build (aarch64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
     steps:
-      - name: Free unused runner disk space
-        shell: bash
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
-          df -h
-
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - name: Клонування репозиторію ZeroClaw
+        uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_ref || github.ref }}
+          repository: zeroclaw-labs/zeroclaw
+          submodules: recursive
 
-      - name: Resolve commit SHA and docker-tags.toml config
-        id: meta
-        shell: bash
-        env:
-          WANT_STEM: ${{ inputs.stem || 'all-features' }}
-          DOCKERFILE_OVERRIDE: ${{ inputs.dockerfile_override }}
-          DISABLE_FAT_LTO: ${{ github.event_name != 'workflow_dispatch' || inputs.disable_fat_lto }}
-        run: |
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "image=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+      - name: Встановлення крос-компілятора ARM64
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu pkg-config
 
-          python3 - <<'PY'
-          import os, pathlib, tomllib
-
-          want = os.environ["WANT_STEM"].strip()
-          override_df = os.environ.get("DOCKERFILE_OVERRIDE", "").strip()
-          disable_lto = os.environ.get("DISABLE_FAT_LTO", "true").lower() == "true"
-
-          data = tomllib.loads(pathlib.Path("dev/ci/docker-tags.toml").read_text())
-          tags = data.get("tags", [])
-
-          entry = next((t for t in tags if t.get("stem") == want), None)
-          if not entry and want == "all-features":
-              entry = next((t for t in tags if "--all-features" in str(t.get("flags", ""))), None)
-
-          if not entry:
-              known = ", ".join(f"{t.get('stem')} ({t.get('flags', '')})" for t in tags)
-              raise SystemExit(f"Stem '{want}' not found. Available in docker-tags.toml: {known}")
-
-          raw_df = str(entry.get("dockerfile", "")).strip()
-          # Containerfile базується на образах stagex/* (тільки linux/amd64), тому замінюємо на Dockerfile
-          if override_df:
-              dockerfile = override_df
-          elif not raw_df or pathlib.Path(raw_df).name == "Containerfile":
-              dockerfile = "Dockerfile"
-          else:
-              dockerfile = raw_df
-
-          flags = str(entry.get("flags", "")).strip()
-          if disable_lto:
-              flags = f"{flags} --config profile.release.lto=false --config profile.release.codegen-units=16 -j 2".strip()
-
-          stem = str(entry.get("stem", want)).strip()
-          print(f"Selected stem={stem} dockerfile={dockerfile} flags={flags}")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"stem={stem}\n")
-              out.write(f"dockerfile={dockerfile}\n")
-              out.write(f"flags={flags}\n")
-              out.write(f"pinned_tag={entry.get('pinned_tag', '')}\n")
-              out.write(f"floating_tag={entry.get('floating_tag', '')}\n")
-          PY
-
-      - name: Log in to GHCR
-        if: ${{ inputs.push || github.event_name == 'push' }}
-        shell: bash
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
-
-      - name: Fetch the build memory helper
-        id: memory_helper
-        shell: bash
-        run: |
-          if [ -f "scripts/ci/dist_runner_memory.sh" ]; then
-            cp "scripts/ci/dist_runner_memory.sh" "${RUNNER_TEMP}/dist_runner_memory.sh"
-          else
-            git fetch --no-tags --depth=1 origin "${GITHUB_WORKFLOW_SHA}"
-            git show "${GITHUB_WORKFLOW_SHA}:scripts/ci/dist_runner_memory.sh" \
-              > "${RUNNER_TEMP}/dist_runner_memory.sh"
-          fi
-
-      - name: Prepare bounded build memory (swap)
-        id: dist_memory
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          bash "${RUNNER_TEMP}/dist_runner_memory.sh" prepare
-          free -h
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
+      - name: Встановлення Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          buildkitd-config-inline: |
-            [worker.oci]
-              max-parallelism = 1
+          targets: aarch64-unknown-linux-gnu
 
-      - name: Build and push linux/arm64 image
-        uses: docker/build-push-action@v6
+      - name: Кешування залежностей Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Компіляція бінарника ZeroClaw з обраними фічами
+        run: |
+          cargo build \
+            --release \
+            --locked \
+            --bin zeroclaw \
+            --target aarch64-unknown-linux-gnu \
+            --no-default-features \
+            --features "acp-bridge,agent-runtime,browser-native,channel-acp-server,channel-email,channel-git,embedded-web,gateway,provider-github,sandbox-landlock,tools-saas,webauthn"
+
+      - name: Публікація зібраного артефакту
+        uses: actions/upload-artifact@v4
         with:
-          context: .
-          file: ${{ steps.meta.outputs.dockerfile }}
-          platforms: linux/arm64
-          push: ${{ inputs.push || github.event_name == 'push' }}
-          build-args: |
-            ZEROCLAW_CARGO_FLAGS=${{ steps.meta.outputs.flags }}
-            ZEROCLAW_BUILD_ID=${{ steps.meta.outputs.sha }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.pinned_tag }}
-            ${{ (inputs.floating || github.event_name == 'push') && format('{0}/{1}:{2}', env.REGISTRY, steps.meta.outputs.image, steps.meta.outputs.floating_tag) || '' }}
-          cache-from: type=gha,scope=arm64-${{ steps.meta.outputs.stem }}
-          cache-to: type=gha,mode=max,scope=arm64-${{ steps.meta.outputs.stem }}
-
-      - name: Report and release owned build memory
-        if: always() && steps.memory_helper.outcome == 'success'
-        timeout-minutes: 5
-        shell: bash
-        env:
-          ZC_DIST_SWAP_FILE: ${{ steps.dist_memory.outputs.swap_file }}
-          ZC_DIST_SWAP_IDENTITY: ${{ steps.dist_memory.outputs.swap_identity }}
-        run: bash "${RUNNER_TEMP}/dist_runner_memory.sh" cleanup
+          name: zeroclaw-aarch64-unknown-linux-gnu
+          path: target/aarch64-unknown-linux-gnu/release/zeroclaw
+          if-no-files-found: error
