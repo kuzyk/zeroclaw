@@ -47,18 +47,19 @@ jobs:
             --no-default-features \
             --features "acp-bridge,agent-runtime,browser-native,channel-acp-server,channel-email,channel-filesystem,channel-git,channel-webhook,embedded-web,gateway,observability-otel,observability-prometheus,provider-github,sandbox-landlock,schema-export,tool-google-workspace,webauthn"
 
-      - name: Пакування релізного архіву (zeroclaw-aarch64-unknown-linux-gnu.tar.gz)
+      - name: Підготовка вмісту пакета (release-pkg/)
         run: |
           rm -rf release-pkg
           mkdir -p release-pkg
           cp target/aarch64-unknown-linux-gnu/release/zeroclaw release-pkg/
+          chmod +x release-pkg/zeroclaw
           mkdir -p release-pkg/web
           cp -r web/dist release-pkg/web/dist
-          tar -czvf zeroclaw-aarch64-unknown-linux-gnu.tar.gz -C release-pkg .
 
-      - name: Завантаження зібраного артефакту
+      # upload-artifact@v4 сам пакує release-pkg/ у плоский .zip (після розпакування на Linux/macOS виконайте: chmod +x zeroclaw)
+      - name: Публікація плоского пакета у GitHub Artifacts (.zip)
         uses: actions/upload-artifact@v4
         with:
           name: zeroclaw-aarch64-unknown-linux-gnu
-          path: zeroclaw-aarch64-unknown-linux-gnu.tar.gz
+          path: release-pkg/
           if-no-files-found: error
