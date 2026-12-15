@@ -1,19 +1,19 @@
-name: Build ZeroClaw Custom Binary
+name: Build ZeroClaw Binary
 
 on:
   workflow_dispatch:
   push:
-    branches: [ master ]
+    branches: [ master, main ]
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-zeroclaw:
-    name: Build (aarch64-unknown-linux-gnu)
+  build:
+    name: Build ZeroClaw (aarch64-unknown-linux-gnu)
     runs-on: ubuntu-latest
     steps:
-      - name: Клонування репозиторію ZeroClaw
+      - name: Клонування репозиторію
         uses: actions/checkout@v4
         with:
           repository: zeroclaw-labs/zeroclaw
@@ -24,23 +24,23 @@ jobs:
 
       - name: Встановлення Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-unknown-linux-gnu
+
+      - name: Додавання цільової платформи Rust
+        run: rustup target add aarch64-unknown-linux-gnu
 
       - name: Кешування залежностей Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Компіляція бінарника ZeroClaw з обраними фічами
+      - name: Збірка бінарника ZeroClaw
         run: |
           cargo build \
             --release \
             --locked \
-            --bin zeroclaw \
             --target aarch64-unknown-linux-gnu \
             --no-default-features \
-            --features "acp-bridge,agent-runtime,browser-native,channel-acp-server,channel-email,channel-git,embedded-web,gateway,provider-github,sandbox-landlock,tools-saas,webauthn"
+            --features "acp-bridge,agent-runtime,browser-native,channel-acp-server,channel-email,channel-git,embedded-web,gateway,provider-github,sandbox-landlock,tool-google-workspace,webauthn"
 
-      - name: Публікація зібраного артефакту
+      - name: Завантаження зібраного артефакту
         uses: actions/upload-artifact@v4
         with:
           name: zeroclaw-aarch64-unknown-linux-gnu
