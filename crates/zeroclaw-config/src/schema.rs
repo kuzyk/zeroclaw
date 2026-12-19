@@ -27,7 +27,7 @@ use tokio::fs::File;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use zeroclaw_api::runtime_status::RuntimeConfigKind;
-use zeroclaw_macros::Configurable;
+use zeroclaw_macros::{ConfigEnum, Configurable};
 
 /// One config snapshot's property application metadata, built once by
 /// [`Config::application_capabilities`] and queried per changed path.
@@ -9720,6 +9720,40 @@ pub struct WebFetchConfig {
     #[serde(default)]
     #[nested]
     pub firecrawl: FirecrawlConfig,
+    /// Provenance rule for fetch targets. A model-built address can carry
+    /// conversation data in its path or query, so `enforce` allows a URL only
+    /// when it is an exact link seen earlier in the conversation (a principal
+    /// message, a search result, a fetched page), its host was named by the
+    /// trusted principal, or its host is on `known_hosts_file`. `record` logs
+    /// what `enforce` would refuse and changes nothing. `off` (the default)
+    /// skips the rule. Runs after the domain checks and before the DNS lookup,
+    /// also for each redirect to another host; it never replaces the SSRF
+    /// checks.
+    #[serde(default)]
+    pub provenance: WebFetchProvenanceMode,
+    /// Operator-maintained list of hosts reachable with any path and query
+    /// under the provenance rule: one host per line, `#` starts a comment,
+    /// subdomains match. Read on each checked fetch, so edits apply without a
+    /// restart. Leave off hosts that pass data on (archivers, translation
+    /// proxies, URL shorteners, form and paste services, request catchers).
+    #[serde(default)]
+    pub known_hosts_file: Option<String>,
+}
+
+/// How `web_fetch` applies the provenance rule (`web_fetch.provenance`).
+#[derive(
+    Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum WebFetchProvenanceMode {
+    /// No provenance check.
+    #[default]
+    Off,
+    /// Log what `enforce` would refuse; fetch anyway.
+    Record,
+    /// Refuse a URL without provenance before any network call.
+    Enforce,
 }
 
 /// Firecrawl fallback mode: scrape a single page or crawl linked pages.
@@ -9802,6 +9836,8 @@ impl Default for WebFetchConfig {
             max_response_size: default_web_fetch_max_response_size(),
             timeout_secs: default_web_fetch_timeout_secs(),
             firecrawl: FirecrawlConfig::default(),
+            provenance: WebFetchProvenanceMode::default(),
+            known_hosts_file: None,
         }
     }
 }
@@ -17538,6 +17574,12 @@ pub struct ChannelsConfig {
     /// not forwarded as individual channel messages. Default: `false`.
     #[serde(default = "default_false")]
     pub show_tool_calls: bool,
+    /// Periodic plain-text liveness notices during channel turns. Zero disables
+    /// them (default). Nonzero values are clamped to 15..3600 seconds. Notices
+    /// contain no tool arguments, model reasoning or completion claims.
+    #[serde(default)]
+    pub message_progress_interval_secs: u64,
+
     /// Notice mode for ordinary same-family, different-model fallback: `off`
     /// (default), `redacted`, or `detailed`. Applies globally to all orchestrated
     /// channels and is read from live config at outbound delivery. Detailed
@@ -18095,6 +18137,7 @@ impl Default for ChannelsConfig {
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: false,
+            message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
@@ -21909,6 +21952,18 @@ impl ChannelConfig for WeComWsConfig {
     }
 }
 
+/// Outgoing text format for the WeChat personal iLink channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ConfigEnum)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum WeChatTextFormat {
+    /// Strip Markdown syntax before sending (historical behavior).
+    #[default]
+    Plain,
+    /// Send the original Markdown text unchanged.
+    Native,
+}
+
 /// WeChat personal iLink Bot channel configuration.
 ///
 /// Uses the iLink Bot API (`ilinkai.weixin.qq.com`) with QR-code login.
@@ -21925,6 +21980,13 @@ pub struct WeChatConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub enabled: bool,
+    /// How outgoing text is encoded for iLink.
+    ///
+    /// `plain` preserves the historical behavior and is the safe default.
+    /// `native` sends Markdown syntax unchanged for clients that render it.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub text_format: WeChatTextFormat,
     /// Override the iLink API base URL. Default: `https://ilinkai.weixin.qq.com`.
     #[tab(Advanced)]
     #[serde(default)]
@@ -25525,6 +25587,7 @@ impl Config {
         self.collect_dns_pinned_proxy_warnings(&mut warnings);
         self.collect_peer_groups_warnings(&mut warnings);
         self.collect_context_compression_ignored_warnings(&mut warnings);
+        self.collect_knowledge_bundles_ignored_warnings(&mut warnings);
         self.collect_verifiable_intent_warnings(&mut warnings);
         self.collect_cron_claim_warnings(&mut warnings);
         self.collect_compiled_out_tool_warnings(&mut warnings);
@@ -25922,6 +25985,41 @@ impl Config {
                     format!("runtime_profiles.{alias}.context_compression.{field}"),
                 ));
             }
+        }
+    }
+
+    fn collect_knowledge_bundles_ignored_warnings(
+        &self,
+        warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
+    ) {
+        use crate::validation_warnings::{KNOWLEDGE_BUNDLES_UNSUPPORTED, ValidationWarning};
+
+        let message = "ZeroClaw currently ignores knowledge_bundles at runtime, so the configured \
+                       sources have no effect.";
+
+        let mut bundle_aliases: Vec<_> = self.knowledge_bundles.keys().collect();
+        bundle_aliases.sort_unstable();
+        for alias in bundle_aliases {
+            warnings.push(ValidationWarning::new(
+                KNOWLEDGE_BUNDLES_UNSUPPORTED,
+                message,
+                format!("knowledge_bundles.{alias}"),
+            ));
+        }
+
+        let mut agent_aliases: Vec<_> = self
+            .agents
+            .iter()
+            .filter(|(_, agent)| !agent.knowledge_bundles.is_empty())
+            .map(|(alias, _)| alias)
+            .collect();
+        agent_aliases.sort_unstable();
+        for alias in agent_aliases {
+            warnings.push(ValidationWarning::new(
+                KNOWLEDGE_BUNDLES_UNSUPPORTED,
+                message,
+                format!("agents.{alias}.knowledge_bundles"),
+            ));
         }
     }
 
@@ -38100,6 +38198,7 @@ auto_save = true
                 max_in_flight_messages: default_channel_max_in_flight_messages(),
                 ack_reactions: true,
                 show_tool_calls: true,
+                message_progress_interval_secs: 0,
                 model_fallback_notice: ModelFallbackNotice::default(),
                 provider_fallback_footer: ProviderFallbackFooter::default(),
                 session_persistence: true,
@@ -40729,6 +40828,7 @@ access_token = "tok"
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
@@ -41398,6 +41498,7 @@ allowed_numbers = ["+1", "+2"]
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
@@ -58769,6 +58870,68 @@ allowed_users = []
                 .iter()
                 .any(|w| w.code == "context_compression_unsupported"),
             "explicit default values must not flag context_compression_unsupported: {warnings:?}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn collect_warnings_silent_for_default_and_empty_knowledge_bundles() {
+        use crate::validation_warnings::KNOWLEDGE_BUNDLES_UNSUPPORTED;
+
+        assert!(warnings_with_code(&Config::default(), KNOWLEDGE_BUNDLES_UNSUPPORTED).is_empty());
+        let config: Config = toml::from_str(
+            r#"
+            [knowledge_bundles]
+
+            [agents.idle]
+            knowledge_bundles = []
+            "#,
+        )
+        .unwrap();
+        assert!(warnings_with_code(&config, KNOWLEDGE_BUNDLES_UNSUPPORTED).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn collect_warnings_flags_knowledge_bundles_in_alias_order() {
+        let config: Config = toml::from_str(
+            r#"
+            [knowledge_bundles.notes]
+            sources = ["notes.md"]
+
+            [knowledge_bundles.archive]
+
+            [knowledge_bundles.guide]
+            sources = ["guide.md"]
+
+            [agents.writer]
+            knowledge_bundles = ["notes", "guide"]
+
+            [agents.researcher]
+            knowledge_bundles = ["guide"]
+
+            [agents.idle]
+            knowledge_bundles = []
+            "#,
+        )
+        .unwrap();
+        let warnings = warnings_with_code(&config, "knowledge_bundles_unsupported");
+        let paths: Vec<_> = warnings
+            .iter()
+            .map(|warning| warning.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "knowledge_bundles.archive",
+                "knowledge_bundles.guide",
+                "knowledge_bundles.notes",
+                "agents.researcher.knowledge_bundles",
+                "agents.writer.knowledge_bundles",
+            ]
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.message.contains("sources have no effect"))
         );
     }
 

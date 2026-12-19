@@ -10,6 +10,7 @@ pub mod media_pipeline;
 pub mod mqtt;
 #[cfg(test)]
 mod turn_characterization;
+mod turn_progress;
 
 // Channel types imported directly from source crates (no shim files)
 #[cfg(feature = "channel-amqp")]
@@ -11278,7 +11279,50 @@ async fn process_channel_message_body(
         let safeguard = take_last_safeguard_fallback();
         (llm_result, fb, safeguard)
     }));
-    let (llm_result, fallback_info, safeguard_notice) = scope_safeguard_fallback(scoped_turn).await;
+    let progress_secs = ctx
+        .live_config
+        .read()
+        .channels
+        .message_progress_interval_secs;
+    let progress_secs = if progress_secs == 0 {
+        0
+    } else {
+        progress_secs.clamp(15, 3600)
+    };
+    let progress_ctx = &ctx;
+    let progress_msg = &msg;
+    let progress_channel = &target_channel;
+    let (llm_result, fallback_info, safeguard_notice) = turn_progress::with_progress(
+        scope_safeguard_fallback(scoped_turn),
+        std::time::Duration::from_secs(progress_secs),
+        |elapsed| async move {
+            if let Some(channel) = progress_channel.as_ref() {
+                let text = channel_runtime_cli_string_with_args(
+                    "channel-runtime-still-working",
+                    &[("seconds", &elapsed.as_secs().to_string())],
+                );
+                if let Some(guarded) = apply_multi_message_narration_policy(
+                    progress_ctx.hooks.as_deref(),
+                    &progress_ctx.prompt_config.security.leak_detection,
+                    outbound_content_format_for_channel(
+                        progress_ctx.prompt_config.as_ref(),
+                        &progress_msg.channel,
+                    ),
+                    &progress_msg.channel,
+                    &progress_msg.reply_target,
+                    "",
+                    text,
+                )
+                .await
+                {
+                    let _ = channel
+                        .send(&SendMessage::reply_to(progress_msg, guarded).suppress_voice())
+                        .await;
+                }
+            }
+        },
+    )
+    .await;
 
     if matches!(llm_result, LlmExecutionResult::Completed(Ok(Ok(_))))
         && let Some(tx) = delta_tx.as_ref()
@@ -12212,7 +12256,7 @@ async fn process_channel_message_body(
                 // (RFCerror-path fix): cancel the draft, then send as
                 // text so a timeout notice is never read aloud on a voice peer.
                 let error_text = zeroclaw_runtime::i18n::get_required_cli_string(
-                    "channel-runtime-request-timeout",
+                    "channel-runtime-task-deadline",
                 );
                 if let Some(draft_id) = draft_message_id.as_deref() {
                     let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
@@ -14488,12 +14532,13 @@ fn build_channel_by_id(
             };
             let workspace_dir = one_shot_channel_workspace_dir(&config, "wechat", &alias);
             Ok(Arc::new(
-                WeChatChannel::new(
+                WeChatChannel::new_with_text_format(
                     alias,
                     peer_resolver,
                     wc.api_base_url.clone(),
                     wc.cdn_base_url.clone(),
                     Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                    wc.text_format,
                 )?
                 .with_persistence_authority(authority.clone())
                 .with_workspace_dir(workspace_dir),
@@ -16771,7 +16816,22 @@ fn collect_configured_channels_with_authority(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_external_peers("wechat", &alias))
         };
-        match WeChatChannel::new(
+        let text_format_resolver: Arc<
+            dyn Fn() -> zeroclaw_config::schema::WeChatTextFormat + Send + Sync,
+        > = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                cfg_arc
+                    .read()
+                    .channels
+                    .wechat
+                    .get(&alias)
+                    .map(|config| config.text_format)
+                    .unwrap_or_default()
+            })
+        };
+        match WeChatChannel::new_with_text_format_resolver(
             alias.clone(),
             peer_resolver,
             wechat.api_base_url.clone(),
@@ -16779,6 +16839,7 @@ fn collect_configured_channels_with_authority(
             Some(WeChatChannel::resolve_state_dir(
                 wechat.state_dir.as_deref(),
             )),
+            text_format_resolver,
         ) {
             Ok(channel) => {
                 channels.push(ConfiguredChannel {
@@ -18865,12 +18926,13 @@ pub async fn deliver_announcement(
             let peers = config.channel_external_peers("wechat", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
-            let ch = WeChatChannel::new(
+            let ch = WeChatChannel::new_with_text_format(
                 alias,
                 peer_resolver,
                 wc.api_base_url.clone(),
                 wc.cdn_base_url.clone(),
                 Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                wc.text_format,
             )?
             .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
@@ -22124,7 +22186,9 @@ pub(crate) mod tests {
                 Redacted,
                 zeroclaw_config::schema::ProviderFallbackFooter::Inline,
             );
-            assert!(redacted.contains("fallback model"));
+            assert!(redacted.contains(&channel_runtime_cli_string(
+                "channel-runtime-model-fallback-redacted"
+            )));
             for identifier in [requested_provider, "custom.private", "model-a", "model-b"] {
                 assert!(!redacted.contains(identifier));
             }
@@ -31296,7 +31360,9 @@ BTC is currently around $65,000 based on latest tool output."#
                 match mode {
                     Off => assert_eq!(delivered, "test-room:accepted answer"),
                     Redacted => {
-                        assert!(delivered.contains("fallback model"));
+                        assert!(delivered.contains(&channel_runtime_cli_string(
+                            "channel-runtime-model-fallback-redacted"
+                        )));
                         for identifier in ["custom.notice", "model-a", "model-b"] {
                             assert!(!delivered.contains(identifier));
                         }
