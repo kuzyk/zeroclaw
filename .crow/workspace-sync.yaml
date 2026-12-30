@@ -1,0 +1,44 @@
+when:
+  - event: manual
+    evaluate: 'GIT_SYNC_ACTION == "pull" || GIT_SYNC_ACTION == "push" || GIT_SYNC_ACTION == "pr_create" || GIT_SYNC_ACTION == "pr_merge"'
+
+variables:
+  GIT_SYNC_ACTION:
+    description: "Git sync action (none runs CI; pull, push, pr_create, or pr_merge runs workspace-sync)"
+    options: [none, pull, push, pr_create, pr_merge]
+    default: none
+  GIT_SYNC_BRANCH:
+    description: "Branch to sync (push/PR allows agent/* only)"
+    default: main
+  GIT_PR_BASE:
+    description: "Target base branch for PR create/merge"
+    default: main
+  GIT_PR_TITLE:
+    description: "PR title (for pr_create)"
+    default: ""
+  GIT_PR_BODY:
+    description: "PR body (for pr_create)"
+    default: ""
+  GIT_PR_DRAFT:
+    description: "Create PR as draft: true or false"
+    default: "false"
+  GIT_PR_MERGE_METHOD:
+    description: "Merge method: merge, squash, or rebase"
+    default: merge
+
+skip_clone: true
+
+steps:
+  - name: sync-folder
+    image: localhost/git-sync
+    settings:
+      path: /src
+      action: ${GIT_SYNC_ACTION}
+      branch: ${GIT_SYNC_BRANCH}
+      pr_base: ${GIT_PR_BASE}
+      pr_title: ${GIT_PR_TITLE}
+      pr_body: ${GIT_PR_BODY}
+      pr_draft: ${GIT_PR_DRAFT}
+      pr_merge_method: ${GIT_PR_MERGE_METHOD}
+    volumes:
+      - /workspace/projects/zeroclaw:/src
