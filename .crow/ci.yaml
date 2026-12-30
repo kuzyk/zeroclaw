@@ -1,0 +1,18 @@
+when:
+  - event: [push, pull_request]
+  - event: manual
+    evaluate: 'GIT_SYNC_ACTION == "" || GIT_SYNC_ACTION == "none"'
+
+variables:
+  GIT_SYNC_ACTION:
+    description: "Git sync action (none runs CI; pull, push, pr_create, or pr_merge runs workspace-sync)"
+    options: [none, pull, push, pr_create, pr_merge]
+    default: none
+
+steps:
+  - name: test
+    image: golang:1.27-trixie
+    commands:
+      - go vet ./...
+      - go test -race ./...
+      - go build ./...
